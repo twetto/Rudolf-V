@@ -38,6 +38,7 @@
 // in the wavefront-per-patch cooperative KLT shader. The extraction
 // SIMD mirrors the texture-gather pattern.
 
+use crate::edgelet::eigen_2x2;
 use crate::fast::Feature;
 use crate::image::{Image, interpolate_bilinear, interpolate_bilinear_unchecked};
 use crate::pyramid::Pyramid;
@@ -77,6 +78,18 @@ pub struct TrackedFeature {
     /// Final mean absolute level-0 patch error. Lower is better.
     /// This is a tracking-quality signal, not a hard gate.
     pub residual: f32,
+}
+
+/// Per-feature hints for `KltTracker::track_into_with_hints`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrackHint {
+    /// Track along the patch's dominant gradient direction only: the
+    /// feature is an edgelet, whose motion along the edge the patch cannot
+    /// measure. That component stays at the prediction (zero without one).
+    pub edgelet: bool,
+    /// Predicted level-0 position in the current frame, the starting point
+    /// of the search (from a pose prior or an IMU rotation).
+    pub prediction: Option<(f32, f32)>,
 }
 
 /// Pre-allocated scratch buffers for KLT tracking.
@@ -291,9 +304,28 @@ impl KltTracker {
         curr_pyramid: &Pyramid,
         features: &[Feature],
         results: &mut Vec<TrackedFeature>,
+        scratch: &mut KltScratch,
+    ) {
+        self.track_into_with_hints(prev_pyramid, curr_pyramid, features, None, results, scratch);
+    }
+
+    /// Track with per-feature hints (edgelet, prediction); `hints`, when
+    /// given, has one entry per feature.
+    pub fn track_into_with_hints(
+        &self,
+        prev_pyramid: &Pyramid,
+        curr_pyramid: &Pyramid,
+        features: &[Feature],
+        hints: Option<&[TrackHint]>,
+        results: &mut Vec<TrackedFeature>,
         #[cfg_attr(feature = "parallel", allow(unused_variables))] // sequential path only
         scratch: &mut KltScratch,
     ) {
+        if let Some(h) = hints {
+            assert_eq!(h.len(), features.len(), "one hint per feature is needed");
+        }
+        let hint = |i: usize| hints.map_or(TrackHint::default(), |h| h[i]);
+
         let num_levels = self
             .max_levels
             .min(prev_pyramid.num_levels())
@@ -309,6 +341,7 @@ impl KltTracker {
             results.clear();
             let par_results: Vec<TrackedFeature> = features
                 .par_iter()
+                .enumerate()
                 .map_init(
                     || {
                         let mut s = KltScratch::new(self.window_size);
@@ -317,11 +350,12 @@ impl KltTracker {
                         sf.ensure_size(patch_size);
                         (s, sf)
                     },
-                    |(thread_scratch, thread_scratch_fixed), feat| {
+                    |(thread_scratch, thread_scratch_fixed), (i, feat)| {
                         self.track_single(
                             prev_pyramid,
                             curr_pyramid,
                             feat,
+                            hint(i),
                             num_levels,
                             thread_scratch,
                             thread_scratch_fixed,
@@ -342,11 +376,12 @@ impl KltTracker {
             results.clear();
             results.reserve(features.len());
 
-            for feat in features {
+            for (i, feat) in features.iter().enumerate() {
                 results.push(self.track_single(
                     prev_pyramid,
                     curr_pyramid,
                     feat,
+                    hint(i),
                     num_levels,
                     scratch,
                     &mut scratch_fixed,
@@ -361,12 +396,18 @@ impl KltTracker {
         prev_pyr: &Pyramid,
         curr_pyr: &Pyramid,
         feature: &Feature,
+        hint: TrackHint,
         num_levels: usize,
         scratch: &mut KltScratch,
         scratch_fixed: &mut KltScratchFixed,
     ) -> TrackedFeature {
-        let mut dx = 0.0f32;
-        let mut dy = 0.0f32;
+        // The prediction, scaled to the coarsest level.
+        let top_scale = 1.0 / (1u32 << num_levels.saturating_sub(1)) as f32;
+        let (mut dx, mut dy) = match hint.prediction {
+            Some((px, py)) => ((px - feature.x) * top_scale, (py - feature.y) * top_scale),
+            None => (0.0, 0.0),
+        };
+        let edgelet = hint.edgelet;
 
         // If both pyramids carry replicate-padded f32 levels with a sufficient
         // border, the IC path uses them and skips per-feature bounds checks.
@@ -389,7 +430,7 @@ impl KltTracker {
                 LkMethod::ForwardAdditive => {
                     let prev_img = &prev_pyr.levels[level];
                     let curr_img = &curr_pyr.levels[level];
-                    self.lk_forward_additive(prev_img, curr_img, feat_x, feat_y, dx, dy)
+                    self.lk_forward_additive(prev_img, curr_img, feat_x, feat_y, dx, dy, edgelet)
                 }
                 LkMethod::InverseCompositional => {
                     if pad_border > 0 {
@@ -402,13 +443,14 @@ impl KltTracker {
                             feat_y + pad_border as f32,
                             dx,
                             dy,
+                            edgelet,
                             scratch,
                         )
                     } else {
                         let prev_img = &prev_pyr.levels[level];
                         let curr_img = &curr_pyr.levels[level];
                         self.lk_inverse_compositional(
-                            prev_img, curr_img, feat_x, feat_y, dx, dy, scratch,
+                            prev_img, curr_img, feat_x, feat_y, dx, dy, edgelet, scratch,
                         )
                     }
                 }
@@ -422,12 +464,22 @@ impl KltTracker {
                             feat_y,
                             dx,
                             dy,
+                            edgelet,
                             scratch_fixed,
                         )
                     } else {
                         let prev_img = &prev_pyr.levels[level];
                         let curr_img = &curr_pyr.levels[level];
-                        self.lk_ic_fixed(prev_img, curr_img, feat_x, feat_y, dx, dy, scratch_fixed)
+                        self.lk_ic_fixed(
+                            prev_img,
+                            curr_img,
+                            feat_x,
+                            feat_y,
+                            dx,
+                            dy,
+                            edgelet,
+                            scratch_fixed,
+                        )
                     }
                 }
             };
@@ -511,6 +563,7 @@ impl KltTracker {
         feat_y: f32,
         mut dx: f32,
         mut dy: f32,
+        edgelet: bool,
     ) -> LkResult {
         let half_i = self.window_size as isize;
 
@@ -585,14 +638,11 @@ impl KltTracker {
                 }
             }
 
-            let det = h00 * h11 - h01 * h01;
-            if det.abs() < 1e-6 {
+            let Some((ih00, ih01, ih11)) = step_matrix(h00, h01, h11, edgelet, 1e-6) else {
                 return LkResult::Singular;
-            }
-            let inv_det = 1.0 / det;
-
-            let delta_x = inv_det * (h11 * b0 - h01 * b1);
-            let delta_y = inv_det * (h00 * b1 - h01 * b0);
+            };
+            let delta_x = ih00 * b0 + ih01 * b1;
+            let delta_y = ih01 * b0 + ih11 * b1;
 
             dx += delta_x;
             dy += delta_y;
@@ -627,6 +677,7 @@ impl KltTracker {
         feat_y: f32,
         mut dx: f32,
         mut dy: f32,
+        edgelet: bool,
         scratch: &mut KltScratch,
     ) -> LkResult {
         let half = self.window_size as isize;
@@ -740,14 +791,9 @@ impl KltTracker {
         }
 
         // Precompute H^{-1} (constant across all iterations).
-        let det = h00 * h11 - h01 * h01;
-        if det.abs() < 1e-6 {
+        let Some((ih00, ih01, ih11)) = step_matrix(h00, h01, h11, edgelet, 1e-6) else {
             return LkResult::Singular;
-        }
-        let inv_det = 1.0 / det;
-        let ih00 = inv_det * h11;
-        let ih01 = -inv_det * h01;
-        let ih11 = inv_det * h00;
+        };
 
         // =================================================================
         // ITERATE: fused extraction + accumulation
@@ -923,6 +969,7 @@ impl KltTracker {
         feat_y: f32,
         mut dx: f32,
         mut dy: f32,
+        edgelet: bool,
         scratch: &mut KltScratchFixed,
     ) -> LkResult {
         let half = self.window_size as isize;
@@ -1035,16 +1082,11 @@ impl KltTracker {
         let h00f = h00 as f32;
         let h01f = h01 as f32;
         let h11f = h11 as f32;
-        let det = h00f * h11f - h01f * h01f;
-        if det.abs() < 1.0 {
-            // Scaled threshold: f32 path uses 1e-6, but our values are
-            // ~4× larger per element. 1.0 is conservative.
+        // Scaled threshold: f32 path uses 1e-6, but our values are
+        // ~4× larger per element. 1.0 is conservative.
+        let Some((ih00, ih01, ih11)) = step_matrix(h00f, h01f, h11f, edgelet, 1.0) else {
             return LkResult::Singular;
-        }
-        let inv_det = 1.0 / det;
-        let ih00 = inv_det * h11f;
-        let ih01 = -inv_det * h01f;
-        let ih11 = inv_det * h00f;
+        };
 
         // =================================================================
         // ITERATE: fused extraction + accumulation
@@ -1152,6 +1194,7 @@ impl KltTracker {
         feat_y: f32,
         mut dx: f32,
         mut dy: f32,
+        edgelet: bool,
         scratch: &mut KltScratchFixed,
     ) -> LkResult {
         let half = self.window_size as isize;
@@ -1258,14 +1301,9 @@ impl KltTracker {
         let h00f = h00 as f32;
         let h01f = h01 as f32;
         let h11f = h11 as f32;
-        let det = h00f * h11f - h01f * h01f;
-        if det.abs() < 1.0 {
+        let Some((ih00, ih01, ih11)) = step_matrix(h00f, h01f, h11f, edgelet, 1.0) else {
             return LkResult::Singular;
-        }
-        let inv_det = 1.0 / det;
-        let ih00 = inv_det * h11f;
-        let ih01 = -inv_det * h01f;
-        let ih11 = inv_det * h00f;
+        };
 
         // Iterate.
         for _iter in 0..self.max_iterations {
@@ -1408,6 +1446,36 @@ enum LkResult {
     Converged(f32, f32),
     MaxIter(f32, f32),
     Singular,
+}
+
+/// The matrix M with step = M·b, for the patch Hessian
+/// H = [[h00, h01], [h01, h11]] and b = Σ ∇T·e; returns (m00, m01, m11).
+///
+/// For a corner, M = H⁻¹, None when det(H) < `min`. For an edgelet, M is
+/// H's rank-1 pseudo-inverse n nᵀ / λ₁, with λ₁ the larger eigenvalue and n
+/// its eigenvector (the edge normal): the step goes along the normal only,
+/// the 1D Lucas-Kanade solution, and the direction along the edge, which
+/// the patch cannot measure, is left alone. None when λ₁ < `min`. An
+/// isotropic H has no normal; it gets the full inverse.
+#[inline]
+fn step_matrix(h00: f32, h01: f32, h11: f32, edgelet: bool, min: f32) -> Option<(f32, f32, f32)> {
+    if edgelet {
+        let (l1, l2, nx, ny) = eigen_2x2(h00, h11, h01);
+        if l1 < min {
+            return None;
+        }
+        if l1 > l2 {
+            let inv = 1.0 / l1;
+            return Some((nx * nx * inv, nx * ny * inv, ny * ny * inv));
+        }
+    }
+
+    let det = h00 * h11 - h01 * h01;
+    if det.abs() < min {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    Some((inv_det * h11, -inv_det * h01, inv_det * h00))
 }
 
 fn mean_abs_patch_residual(
@@ -2423,6 +2491,36 @@ fn bilerp_clamped_u8(img: &Image<u8>, x: f32, y: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edgelet_step_is_along_the_normal_only() {
+        // H = 9 n nᵀ + 1 t tᵀ with n at 30°: λ₁ = 9 along n, λ₂ = 1 along t.
+        let (c, s) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+        let (h00, h01, h11) = (9.0 * c * c + s * s, 8.0 * c * s, 9.0 * s * s + c * c);
+
+        let (m00, m01, m11) = step_matrix(h00, h01, h11, true, 1e-6).unwrap();
+        // b for a true motion of 2 along n and 5 along t: b = H·(2n + 5t).
+        let (vx, vy) = (2.0 * c - 5.0 * s, 2.0 * s + 5.0 * c);
+        let (b0, b1) = (h00 * vx + h01 * vy, h01 * vx + h11 * vy);
+        let (dx, dy) = (m00 * b0 + m01 * b1, m01 * b0 + m11 * b1);
+        // The step recovers the normal part and ignores the tangential one.
+        assert!(
+            (dx - 2.0 * c).abs() < 1e-5 && (dy - 2.0 * s).abs() < 1e-5,
+            "({dx}, {dy})"
+        );
+
+        // A corner gets the full inverse, and recovers both.
+        let (m00, m01, m11) = step_matrix(h00, h01, h11, false, 1e-6).unwrap();
+        let (dx, dy) = (m00 * b0 + m01 * b1, m01 * b0 + m11 * b1);
+        assert!(
+            (dx - vx).abs() < 1e-4 && (dy - vy).abs() < 1e-4,
+            "({dx}, {dy})"
+        );
+
+        // Flat: no step either way.
+        assert!(step_matrix(0.0, 0.0, 0.0, true, 1e-6).is_none());
+        assert!(step_matrix(0.0, 0.0, 0.0, false, 1e-6).is_none());
+    }
 
     fn make_test_image(w: usize, h: usize, sq_x: usize, sq_y: usize, sq_size: usize) -> Image<u8> {
         let mut img = Image::from_vec(w, h, vec![30u8; w * h]);

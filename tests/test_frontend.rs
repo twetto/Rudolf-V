@@ -1,6 +1,7 @@
 // tests/test_frontend.rs — Integration tests for the visual frontend pipeline.
 
-use rudolf_v::frontend::{DetectorType, Frontend, FrontendConfig};
+use rudolf_v::camera::CameraIntrinsics;
+use rudolf_v::frontend::{DetectorType, EdgeletTrack, Frontend, FrontendConfig};
 use rudolf_v::image::Image;
 use rudolf_v::klt::LkMethod;
 
@@ -166,4 +167,165 @@ fn ic_frontend_works() {
     frontend.process(&img1);
     let (_, stats) = frontend.process(&img2);
     assert!(stats.tracked > 0, "IC frontend should track: {stats:?}");
+}
+
+// ===== Edgelets =====
+
+/// A smooth straight edge at 60° to the image rows, dark to bright along
+/// (cos 30°, sin 30°), shifted `shift` px along x. No corners anywhere.
+fn make_edge_scene(shift: f32) -> Image<u8> {
+    let (w, h) = (160, 120);
+    let (nx, ny) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+    let mut img = Image::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let d = (x as f32 - 80.0 - shift) * nx + (y as f32 - 60.0) * ny;
+            img.set(
+                x,
+                y,
+                (40.0 + 180.0 / (1.0 + (-d / 1.2).exp())).round() as u8,
+            );
+        }
+    }
+    img
+}
+
+fn edgelet_config() -> FrontendConfig {
+    FrontendConfig {
+        edgelets_enabled: true,
+        lbp_verification_enabled: false,
+        ..FrontendConfig::default()
+    }
+}
+
+#[test]
+fn edgelets_leave_corners_untouched() {
+    let run = |edgelets_enabled: bool| {
+        let config = FrontendConfig {
+            edgelets_enabled,
+            edgelet_threshold: 500.0,
+            ..FrontendConfig::default()
+        };
+        let mut frontend = Frontend::new(config, 160, 120);
+        let mut frames = Vec::new();
+        let mut edgelets = 0;
+        for i in 0..6 {
+            let (features, _) = frontend.process(&make_scene(i, i / 2));
+            frames.push(
+                features
+                    .iter()
+                    .map(|f| (f.x.to_bits(), f.y.to_bits(), f.score.to_bits()))
+                    .collect::<Vec<_>>(),
+            );
+            edgelets += frontend.edgelets().len();
+        }
+        (frames, edgelets)
+    };
+
+    let (without, none) = run(false);
+    let (with, some) = run(true);
+    assert_eq!(none, 0);
+    assert!(some > 0, "the rectangles' sides should give edgelets");
+    assert_eq!(without, with, "corner tracks changed with edgelets on");
+}
+
+/// Track the edge scene's sideways move (2 px per frame, an edge at 30°)
+/// and check every track: it keeps its id and follows the motion across the
+/// edge, while its position along the edge stays at the prediction (where
+/// it was: no prior, or an identity rotation).
+fn check_edge_tracks(config: FrontendConfig, with_prior: bool) {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut frontend = Frontend::new(config, 160, 120);
+    frontend.process(&make_edge_scene(0.0));
+    let mut prev: Vec<EdgeletTrack> = frontend.edgelets().to_vec();
+    assert!(prev.len() >= 3, "got {} edgelets", prev.len());
+    let (nx, ny) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+    let flow = 2.0 * nx;
+
+    for k in 1..5 {
+        if with_prior {
+            frontend.set_pose_prior(identity, [-0.05, 0.0, 0.0]);
+        }
+        frontend.process(&make_edge_scene(2.0 * k as f32));
+        let curr = frontend.edgelets();
+
+        for p in &prev {
+            let t = curr
+                .iter()
+                .find(|t| t.edgelet.feature.id == p.edgelet.feature.id)
+                .unwrap_or_else(|| panic!("frame {k}: id {} lost", p.edgelet.feature.id));
+            assert_eq!(t.age, p.age + 1);
+            let dx = t.edgelet.feature.x - p.edgelet.feature.x;
+            let dy = t.edgelet.feature.y - p.edgelet.feature.y;
+
+            // What the image measures: the motion across the edge.
+            let across = dx * nx + dy * ny;
+            assert!((across - flow).abs() < 0.1, "across the edge {across}");
+            assert!(
+                (t.normal_flow - flow).abs() < 0.1,
+                "normal flow {}",
+                t.normal_flow
+            );
+            // Along the edge the tracker keeps the prediction; it may drift
+            // a little, but does not follow the true motion along the edge
+            // (-1 px here).
+            let along = -dx * ny + dy * nx;
+            assert!(along.abs() < 0.5, "along the edge {along}");
+        }
+        prev = curr.to_vec();
+    }
+}
+
+#[test]
+fn edgelet_tracks_keep_their_ids() {
+    check_edge_tracks(edgelet_config(), false);
+}
+
+#[test]
+fn edgelet_tracks_keep_their_ids_with_a_pose_prior() {
+    let config = FrontendConfig {
+        camera: Some(CameraIntrinsics::new(200.0, 200.0, 80.0, 60.0, 160, 120)),
+        ..edgelet_config()
+    };
+    check_edge_tracks(config, true);
+}
+
+#[test]
+fn edgelets_follow_the_corner_flow_along_their_edges() {
+    // The rectangles move diagonally, 1 px right and 1 px down per frame.
+    // Their sides are horizontal and vertical edges, so half of the motion
+    // is along each edgelet's edge, which the image cannot see; the flow of
+    // the corners around it supplies it.
+    let config = FrontendConfig {
+        edgelet_threshold: 500.0,
+        ..edgelet_config()
+    };
+    let mut frontend = Frontend::new(config, 160, 120);
+    frontend.process(&make_scene(0, 0));
+    let mut prev: Vec<EdgeletTrack> = frontend.edgelets().to_vec();
+    assert!(prev.len() >= 3, "got {} edgelets", prev.len());
+
+    let mut followed = 0;
+    for k in 1..5 {
+        frontend.process(&make_scene(k, k));
+        let curr = frontend.edgelets();
+        for t in curr {
+            let Some(p) = prev
+                .iter()
+                .find(|p| p.edgelet.feature.id == t.edgelet.feature.id)
+            else {
+                continue;
+            };
+            followed += 1;
+            let dx = t.edgelet.feature.x - p.edgelet.feature.x;
+            let dy = t.edgelet.feature.y - p.edgelet.feature.y;
+            assert!(
+                (dx - 1.0).abs() < 0.3 && (dy - 1.0).abs() < 0.3,
+                "frame {k}: id {} moved ({dx}, {dy})",
+                t.edgelet.feature.id
+            );
+        }
+        prev = curr.to_vec();
+    }
+    assert!(followed >= 6, "only {followed} edgelet steps were tracked");
 }

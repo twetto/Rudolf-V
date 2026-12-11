@@ -63,7 +63,7 @@ example there.
 |---|---|
 | Images | `image` (`Image<T>`, views, bilinear sampling), `convert`, `convolution`, `pyramid`, `histeq` (global, CLAHE) |
 | Detection | `fast` (FAST-9…12), `shi_tomasi`, `harris`, `nms`, `occupancy` (spatial distribution), `checkerboard` (ChESS) |
-| Tracking | `klt` (pyramidal, inverse-compositional), `essential` (8-point + RANSAC), `frontend` (detect, track, replenish, verify) |
+| Tracking | `klt` (pyramidal, inverse-compositional), `edgelet` (Shi-Tomasi's tensor read for edges; tracked along the normal), `essential` (8-point + RANSAC), `frontend` (detect, track, replenish, verify) |
 | Cameras and stereo | `camera` (models, EuRoC calibration), `rectify`, `stereo` (sparse feature matching), `rigid_ransac` (3D-3D motion) |
 | Dense depth | `dense_stereo` (DIS-style matcher), `sgbm` (as OpenCV's StereoSGBM, `MODE_HH`), `stereo_net` + `tensorrt` (LAS2, Light ESS; Unix) |
 | GPU | `gpu::frontend` (`GpuFrontend`, a drop-in for `Frontend`) over `gpu::pyramid`, `fast`, `klt`, `histeq`, `clahe`; `gpu::dense_stereo`, `sgbm`, `checkerboard` |

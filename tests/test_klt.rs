@@ -2,7 +2,7 @@
 
 use rudolf_v::fast::{FastDetector, Feature};
 use rudolf_v::image::Image;
-use rudolf_v::klt::{KltTracker, TrackStatus};
+use rudolf_v::klt::{KltScratch, KltTracker, LkMethod, TrackHint, TrackStatus};
 use rudolf_v::pyramid::Pyramid;
 
 /// Create a scene with multiple bright squares — good texture for tracking.
@@ -158,4 +158,84 @@ fn tracked_features_preserve_metadata() {
     assert_eq!(results[0].feature.id, 42);
     assert_eq!(results[1].feature.id, 99);
     assert_eq!(results[0].feature.level, 0);
+}
+
+// ===== Hints =====
+
+#[test]
+fn default_hints_change_nothing() {
+    let img1 = make_textured_scene(0, 0);
+    let img2 = make_textured_scene(3, 2);
+    let pyr1 = Pyramid::build(&img1, 3, 1.0);
+    let pyr2 = Pyramid::build(&img2, 3, 1.0);
+    let features = FastDetector::new(20, 9).detect(&img1);
+    assert!(!features.is_empty());
+
+    for method in [
+        LkMethod::ForwardAdditive,
+        LkMethod::InverseCompositional,
+        LkMethod::InverseCompositionalFixed,
+    ] {
+        let tracker = KltTracker::with_method(7, 30, 0.01, 3, method);
+        let plain = tracker.track(&pyr1, &pyr2, &features);
+        let hints = vec![TrackHint::default(); features.len()];
+        let mut hinted = Vec::new();
+        tracker.track_into_with_hints(
+            &pyr1,
+            &pyr2,
+            &features,
+            Some(&hints),
+            &mut hinted,
+            &mut KltScratch::new(7),
+        );
+        for (a, b) in plain.iter().zip(&hinted) {
+            assert_eq!(a.status, b.status, "{method:?}");
+            assert_eq!(a.feature.x.to_bits(), b.feature.x.to_bits(), "{method:?}");
+            assert_eq!(a.feature.y.to_bits(), b.feature.y.to_bits(), "{method:?}");
+        }
+    }
+}
+
+#[test]
+fn prediction_hint_seeds_the_search() {
+    // A 9 px shift on a single level is far outside the window's reach;
+    // a prediction 1 px off brings it back in.
+    let img1 = make_textured_scene(0, 0);
+    let img2 = make_textured_scene(9, 0);
+    let pyr1 = Pyramid::build(&img1, 1, 1.0);
+    let pyr2 = Pyramid::build(&img2, 1, 1.0);
+    let features = vec![Feature {
+        x: 35.0,
+        y: 35.0,
+        score: 1.0,
+        level: 0,
+        id: 0,
+        descriptor: 0,
+    }];
+    let hints = [TrackHint {
+        edgelet: false,
+        prediction: Some((35.0 + 8.0, 35.0 + 1.0)),
+    }];
+
+    let tracker = KltTracker::with_method(7, 30, 0.01, 1, LkMethod::InverseCompositional);
+    let mut results = Vec::new();
+    tracker.track_into_with_hints(
+        &pyr1,
+        &pyr2,
+        &features,
+        Some(&hints),
+        &mut results,
+        &mut KltScratch::new(7),
+    );
+    assert_eq!(results[0].status, TrackStatus::Tracked);
+    assert!(
+        (results[0].feature.x - 44.0).abs() < 0.1,
+        "x = {}",
+        results[0].feature.x
+    );
+    assert!(
+        (results[0].feature.y - 35.0).abs() < 0.1,
+        "y = {}",
+        results[0].feature.y
+    );
 }

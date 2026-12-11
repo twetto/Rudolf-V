@@ -15,9 +15,14 @@
 //   vis_output/euroc_tracks.svg        — feature tracks overlaid on last frame
 //   vis_output/euroc_stats.csv         — per-frame statistics
 //   stdout                             — per-frame summary
+//
+// RUDOLF_EXPORT_FRAMES=1 also writes vis_output/frames/frame_*.png, one overlay
+// per frame: corners in green, edgelets in magenta as a short segment along the
+// edge (as SVO draws them). RUDOLF_EDGELETS=1 turns the edgelets on.
 
 use rudolf_v::camera::CameraIntrinsics;
 use rudolf_v::essential::RansacConfig;
+use rudolf_v::frontend::EdgeletTrack;
 use rudolf_v::frontend::{Frontend, FrontendConfig};
 use rudolf_v::histeq::HistEqMethod;
 use rudolf_v::image::Image;
@@ -115,6 +120,11 @@ fn main() {
         klt_method: LkMethod::InverseCompositional,
         histeq: HistEqMethod::Global,
         camera,
+        edgelets_enabled: env::var_os("RUDOLF_EDGELETS").is_some(),
+        edgelet_max_normal_rotation_deg: env::var("RUDOLF_EDGELET_MAX_TURN_DEG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30.0),
         ransac: RansacConfig {
             threshold: 1e-5,
             max_iterations: 200,
@@ -123,8 +133,12 @@ fn main() {
         ..Default::default()
     };
     println!(
-        "Config: max_features={}, cell={}px, pyramid={}L, klt_window={}, histeq=global",
-        config.max_features, config.cell_size, config.pyramid_levels, config.klt_window
+        "Config: max_features={}, cell={}px, pyramid={}L, klt_window={}, histeq=global, edgelets={}",
+        config.max_features,
+        config.cell_size,
+        config.pyramid_levels,
+        config.klt_window,
+        config.edgelets_enabled
     );
 
     let mut frontend = Frontend::new(config, img_w, img_h);
@@ -133,7 +147,8 @@ fn main() {
     let mut track_history: Vec<(u64, Vec<(f32, f32)>)> = Vec::new();
 
     // Stats CSV.
-    let mut stats_csv = String::from("frame,tracked,lost,rejected,new,total,occupied_cells\n");
+    let mut stats_csv =
+        String::from("frame,tracked,lost,rejected,new,total,occupied_cells,edgelets\n");
     let expected_flow = match (
         env::var("RUDOLF_EXPECT_FLOW_DX"),
         env::var("RUDOLF_EXPECT_FLOW_DY"),
@@ -151,6 +166,10 @@ fn main() {
 
     fs::create_dir_all("vis_output").ok();
     let export_frames = env::var_os("RUDOLF_EXPORT_FRAMES").is_some();
+    // RUDOLF_DUMP_TRACKS=1: every corner and edgelet of every frame, for
+    // offline analysis.
+    let mut tracks_csv = env::var_os("RUDOLF_DUMP_TRACKS")
+        .map(|_| String::from("frame,kind,id,x,y,nx,ny,normal_flow\n"));
     if export_frames {
         fs::create_dir_all("vis_output/frames").expect("failed to create frame export directory");
         println!("Frame export enabled: vis_output/frames/frame_*.png");
@@ -183,14 +202,15 @@ fn main() {
 
         writeln!(
             stats_csv,
-            "{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{}",
             i,
             stats.tracked,
             stats.lost,
             stats.rejected,
             stats.new_detections,
             stats.total,
-            stats.occupied_cells
+            stats.occupied_cells,
+            stats.edgelets
         )
         .unwrap();
 
@@ -219,11 +239,27 @@ fn main() {
             }
         }
 
+        if let Some(csv) = &mut tracks_csv {
+            for f in features {
+                writeln!(csv, "{i},c,{},{:.3},{:.3},0,0,0", f.id, f.x, f.y).unwrap();
+            }
+            for t in frontend.edgelets() {
+                let e = &t.edgelet;
+                writeln!(
+                    csv,
+                    "{i},e,{},{:.3},{:.3},{:.4},{:.4},{:.3}",
+                    e.feature.id, e.feature.x, e.feature.y, e.nx, e.ny, t.normal_flow
+                )
+                .unwrap();
+            }
+        }
+
         if export_frames {
             let frame = render_frame_overlay(
                 &img,
                 &track_history,
                 &seen_ids,
+                frontend.edgelets(),
                 i,
                 stats.tracked,
                 stats.total,
@@ -234,6 +270,10 @@ fn main() {
         }
 
         last_img = Some(img);
+    }
+
+    if let Some(csv) = tracks_csv {
+        fs::write("vis_output/euroc_tracks.csv", csv).unwrap();
     }
 
     // Write stats CSV.
@@ -441,6 +481,7 @@ fn render_frame_overlay(
     img: &Image<u8>,
     track_history: &[(u64, Vec<(f32, f32)>)],
     active_ids: &[u64],
+    edgelets: &[EdgeletTrack],
     frame_idx: usize,
     tracked: usize,
     total: usize,
@@ -468,10 +509,23 @@ fn render_frame_overlay(
         for pair in recent.windows(2) {
             let (x0, y0) = pair[1];
             let (x1, y1) = pair[0];
-            draw_rgb_line(&mut out, x0, y0, x1, y1, Rgb([80, 220, 255]));
+            draw_rgb_line(&mut out, x0, y0, x1, y1, Rgb([20, 150, 40]));
         }
         if let Some(&(x, y)) = points.last() {
             draw_rgb_circle(&mut out, x, y, 3, Rgb([40, 255, 80]));
+        }
+    }
+
+    // An edgelet: a segment along the edge (perpendicular to its normal),
+    // three pixels wide.
+    const HALF: f32 = 9.0;
+    for t in edgelets {
+        let e = &t.edgelet;
+        let (tx, ty) = (-e.ny * HALF, e.nx * HALF);
+        for k in -1..=1 {
+            let x = e.feature.x + k as f32 * e.nx;
+            let y = e.feature.y + k as f32 * e.ny;
+            draw_rgb_line(&mut out, x - tx, y - ty, x + tx, y + ty, Rgb([255, 0, 255]));
         }
     }
 
@@ -484,7 +538,10 @@ fn render_frame_overlay(
         &mut out,
         8,
         h + 8,
-        &format!("frame {frame_idx:04} tracked {tracked:03} total {total:03}"),
+        &format!(
+            "frame {frame_idx:04} tracked {tracked:03} total {total:03} edgelets {:03}",
+            edgelets.len()
+        ),
         Rgb([230, 230, 230]),
     );
 
@@ -620,6 +677,12 @@ fn tiny_glyph(ch: char) -> [u8; 7] {
         ],
         't' => [
             0b01000, 0b01000, 0b11100, 0b01000, 0b01000, 0b01001, 0b00110,
+        ],
+        'g' => [
+            0b00000, 0b01111, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110,
+        ],
+        's' => [
+            0b00000, 0b00000, 0b01111, 0b10000, 0b01110, 0b00001, 0b11110,
         ],
         'l' => [
             0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,

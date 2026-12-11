@@ -763,6 +763,7 @@ impl GpuFrontend {
             total: 0,
             occupied_cells: 0,
             total_cells: self.grid.total_cells(),
+            edgelets: 0,
             timing: TimingStats::default(),
         };
 

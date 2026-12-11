@@ -22,6 +22,7 @@
 //   more idiomatic than enum matching.
 
 use crate::camera::CameraIntrinsics;
+use crate::edgelet::{Edgelet, EdgeletDetector, EdgeletScratch, EdgeletTracker, best_per_cell};
 use crate::essential::{self, BearingCorrespondence, RansacConfig};
 use crate::fast::{FastDetector, Feature};
 use crate::harris::HarrisDetector;
@@ -33,6 +34,7 @@ use crate::occupancy::OccupancyGrid;
 use crate::pyramid::{Pyramid, PyramidScratch};
 use crate::shi_tomasi::{ShiTomasiDetector, ShiTomasiScratch};
 use camera_geometry::{CameraModel, CameraProjection, Pixel};
+use nalgebra::Vector3;
 
 /// Which corner detector to use.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +130,25 @@ impl TrackMeta {
             ),
         }
     }
+}
+
+/// An edgelet track: a point on an edge in a cell where no corner was
+/// found (SVO's fallback for textureless cells), and the edge's normal.
+///
+/// The image fixes an edgelet's motion along its normal only. Its position
+/// along the edge is the prediction's (the rotation prior, or where it was)
+/// and carries no image information, so an id names the edge, not a point
+/// on it: a backend should use only the residual across the edge.
+#[derive(Debug, Clone)]
+pub struct EdgeletTrack {
+    /// Position, id and unit normal (dark to bright).
+    pub edgelet: Edgelet,
+    /// Frames since this id was assigned.
+    pub age: u16,
+    /// This frame's motion along the normal, in pixels.
+    pub normal_flow: f32,
+    /// The normal when the edgelet was detected.
+    pub birth_normal: (f32, f32),
 }
 
 /// Detector trait — unifies FAST and Harris behind a common interface.
@@ -534,6 +555,23 @@ pub struct FrontendConfig {
     /// diverging VIO) — this breaks the reject->starve->diverge feedback
     /// loop. Default 0.5.
     pub epipolar_max_reject_frac: f64,
+    /// Track edgelets in cells where no corner is found (see
+    /// [`EdgeletTrack`]), apart from the corners: those are detected,
+    /// tracked and verified exactly as without edgelets. Off by default.
+    pub edgelets_enabled: bool,
+    /// Edgelet reservoir capacity, on top of `max_features`.
+    pub max_edgelets: usize,
+    /// Edgelet score floor (λ₁ − λ₂ of the Sobel structure tensor); the
+    /// default 2000 is about a 16 grey-level step.
+    pub edgelet_threshold: f32,
+    /// Edgelet structure tensor block size.
+    pub edgelet_block_size: usize,
+    /// Largest λ₂ / λ₁ for an edgelet; above it the patch is a corner.
+    pub edgelet_corner_ratio: f32,
+    /// Drop an edgelet whose normal turns more than this from the one it
+    /// was detected with: it slid around a corner onto another edge, or the
+    /// edge is curved.
+    pub edgelet_max_normal_rotation_deg: f32,
 }
 
 impl Default for FrontendConfig {
@@ -573,6 +611,12 @@ impl Default for FrontendConfig {
             epipolar_refine: false,
             epipolar_min_baseline: 1e-3,
             epipolar_max_reject_frac: 0.5,
+            edgelets_enabled: false,
+            max_edgelets: 50,
+            edgelet_threshold: 2000.0,
+            edgelet_block_size: 2,
+            edgelet_corner_ratio: 0.1,
+            edgelet_max_normal_rotation_deg: 30.0,
         }
     }
 }
@@ -614,6 +658,10 @@ pub struct Frontend {
     /// Relative-pose prior (R, t: prev -> curr camera) for the epipolar gate,
     /// set via `set_pose_prior` before `process()`; consumed by that call.
     pose_prior: Option<([[f64; 3]; 3], [f64; 3])>,
+    /// Edgelet tracks, apart from `features` (`edgelets_enabled`).
+    edgelets: Vec<EdgeletTrack>,
+    /// Scratch for edgelet detection; sized on first use.
+    edgelet_scratch: EdgeletScratch,
 }
 
 /// Per-stage timing breakdown from a single `process()` call.
@@ -681,6 +729,8 @@ pub struct FrameStats {
     pub occupied_cells: usize,
     /// Total grid cells.
     pub total_cells: usize,
+    /// Edgelet tracks after this frame (`FrontendConfig::edgelets_enabled`).
+    pub edgelets: usize,
     /// Per-stage timing breakdown.
     pub timing: TimingStats,
 }
@@ -726,6 +776,8 @@ impl Frontend {
             img_w,
             img_h,
             pose_prior: None,
+            edgelets: Vec::new(),
+            edgelet_scratch: EdgeletScratch::new(0, 0),
         }
     }
 
@@ -794,10 +846,6 @@ impl Frontend {
         );
         timing.pyramid = t0.elapsed().as_secs_f64();
 
-        // After pyramid construction, u8_levels[0] holds the (possibly
-        // LUT-remapped) input image. Use it for detection below.
-        let input = self.curr_pyramid.u8_level(0);
-
         let mut stats = FrameStats {
             tracked: 0,
             lost: 0,
@@ -806,6 +854,7 @@ impl Frontend {
             total: 0,
             occupied_cells: 0,
             total_cells: self.grid.total_cells(),
+            edgelets: 0,
             timing: TimingStats::default(),
         };
 
@@ -1043,6 +1092,13 @@ impl Frontend {
             // First frame: no tracking, no RANSAC.
         }
 
+        // Step 2c: Track edgelets.
+        if self.config.edgelets_enabled && self.has_prev && !self.edgelets.is_empty() {
+            let t0 = Instant::now();
+            self.track_edgelets(pose_prior.map(|(r, _)| r));
+            timing.klt += t0.elapsed().as_secs_f64();
+        }
+
         let pruned = prune_low_reservoir_score(
             &mut self.features,
             &mut self.track_meta,
@@ -1073,6 +1129,9 @@ impl Frontend {
 
         // Step 4: Detect new features in unoccupied cells.
         let t0 = Instant::now();
+        // After pyramid construction, u8_levels[0] holds the (possibly
+        // LUT-remapped) input image.
+        let input = self.curr_pyramid.u8_level(0);
         let slots_available = self.config.max_features.saturating_sub(self.features.len());
 
         if slots_available > 0 {
@@ -1173,6 +1232,11 @@ impl Frontend {
             }
         }
 
+        // Step 4b: Edgelets in the cells still empty, up to their budget.
+        if self.config.edgelets_enabled {
+            self.replenish_edgelets();
+        }
+
         timing.detect = t0.elapsed().as_secs_f64();
 
         // Step 6: Mark that we have a valid previous frame, store feature snapshot.
@@ -1183,6 +1247,7 @@ impl Frontend {
         timing.total = t_total.elapsed().as_secs_f64();
 
         stats.total = self.features.len();
+        stats.edgelets = self.edgelets.len();
         stats.occupied_cells = self.grid.total_cells() - self.grid.count_empty();
         stats.timing = timing;
 
@@ -1192,6 +1257,11 @@ impl Frontend {
     /// Get the current feature list (without processing a new frame).
     pub fn features(&self) -> &[Feature] {
         &self.features
+    }
+
+    /// The current edgelet tracks (`FrontendConfig::edgelets_enabled`).
+    pub fn edgelets(&self) -> &[EdgeletTrack] {
+        &self.edgelets
     }
 
     /// Get metadata for the current feature list.
@@ -1210,8 +1280,15 @@ impl Frontend {
     ///
     /// Returns the number of active tracks removed.
     pub fn drop_tracks(&mut self, ids: &[u64]) -> usize {
-        if ids.is_empty() || self.features.is_empty() {
+        if ids.is_empty() {
             return 0;
+        }
+        let edgelets_before = self.edgelets.len();
+        self.edgelets
+            .retain(|t| !ids.contains(&t.edgelet.feature.id));
+        let edgelets_dropped = edgelets_before - self.edgelets.len();
+        if self.features.is_empty() {
+            return edgelets_dropped;
         }
 
         debug_assert_eq!(self.features.len(), self.track_meta.len());
@@ -1241,7 +1318,7 @@ impl Frontend {
             self.grid.mark(feature.x, feature.y);
         }
 
-        before - write
+        before - write + edgelets_dropped
     }
 
     pub fn current_pyramid(&self) -> &Pyramid {
@@ -1282,6 +1359,7 @@ impl Frontend {
         self.features.clear();
         self.track_meta.clear();
         self.prev_features.clear();
+        self.edgelets.clear();
         self.pose_prior = None;
         self.grid.clear();
         // Don't reset next_id — IDs should be globally unique.
@@ -1309,6 +1387,167 @@ impl Frontend {
     pub fn set_detector(&mut self, detector: DetectorType) {
         self.config.detector = detector;
     }
+
+    /// Track the edgelets into the current frame: along their normals, from
+    /// a prediction. The image cannot see motion along an edge, so the
+    /// prediction is what keeps an edgelet on the same part of the scene:
+    /// the median flow of the tracked corners near it, or, with too few of
+    /// those, the rotation of the pose prior.
+    fn track_edgelets(&mut self, rotation: Option<[[f64; 3]; 3]>) {
+        // Forward-additive LK steps along the current frame's normal, which
+        // slides an edgelet along a rotating edge; edgelets use IC instead.
+        let method = match self.config.klt_method {
+            LkMethod::ForwardAdditive => LkMethod::InverseCompositional,
+            method => method,
+        };
+        let tracker = EdgeletTracker::new(
+            self.config.klt_window,
+            self.config.klt_max_iter,
+            self.config.klt_epsilon,
+            self.config.pyramid_levels,
+        )
+        .with_method(method);
+
+        let tracks = std::mem::take(&mut self.edgelets);
+        let prev: Vec<Edgelet> = tracks.iter().map(|t| t.edgelet.clone()).collect();
+        let cam = self.camera_projection.as_ref();
+
+        // Corner flow this frame: (previous position, displacement).
+        let prev_pos: std::collections::HashMap<u64, (f32, f32)> = self
+            .prev_features
+            .iter()
+            .map(|f| (f.id, (f.x, f.y)))
+            .collect();
+        let flow: Vec<(f32, f32, f32, f32)> = self
+            .features
+            .iter()
+            .filter_map(|f| {
+                let &(px, py) = prev_pos.get(&f.id)?;
+                Some((px, py, f.x - px, f.y - py))
+            })
+            .collect();
+        let radius = (2 * self.config.cell_size) as f32;
+        let mut near_dx = Vec::new();
+        let mut near_dy = Vec::new();
+        let predictions: Vec<(f32, f32)> = prev
+            .iter()
+            .map(|e| {
+                let (x, y) = (e.feature.x, e.feature.y);
+                near_dx.clear();
+                near_dy.clear();
+                for &(px, py, dx, dy) in &flow {
+                    if (px - x).hypot(py - y) < radius {
+                        near_dx.push(dx);
+                        near_dy.push(dy);
+                    }
+                }
+                if near_dx.len() >= MIN_FLOW_NEIGHBOURS {
+                    return (x + median(&mut near_dx), y + median(&mut near_dy));
+                }
+                match (rotation, cam) {
+                    (Some(r), Some(cam)) => rotate_pixel(cam, &r, x, y).unwrap_or((x, y)),
+                    _ => (x, y),
+                }
+            })
+            .collect();
+        let predictions = Some(predictions);
+        let mut results = Vec::with_capacity(prev.len());
+        tracker.track_into(
+            &self.prev_pyramid,
+            &self.curr_pyramid,
+            &prev,
+            predictions.as_deref(),
+            &mut results,
+        );
+
+        let min_cos = self
+            .config
+            .edgelet_max_normal_rotation_deg
+            .to_radians()
+            .cos();
+
+        for (old, r) in tracks.iter().zip(results) {
+            if r.status != TrackStatus::Tracked {
+                continue;
+            }
+            let edgelet = r.edgelet;
+            // A normal that turned this far from its first is another edge,
+            // or a curved one. Comparing with the first, not the previous,
+            // catches the slow turn of an edgelet sliding round a corner.
+            let (bx, by) = old.birth_normal;
+            if edgelet.nx * bx + edgelet.ny * by < min_cos {
+                continue;
+            }
+            self.edgelets.push(EdgeletTrack {
+                edgelet,
+                age: old.age.saturating_add(1),
+                normal_flow: r.normal_flow,
+                birth_normal: old.birth_normal,
+            });
+        }
+    }
+
+    /// Detect edgelets in the cells that neither a corner nor an edgelet
+    /// holds, best first, up to `max_edgelets`.
+    fn replenish_edgelets(&mut self) {
+        for t in &self.edgelets {
+            self.grid.mark(t.edgelet.feature.x, t.edgelet.feature.y);
+        }
+        let slots = self.config.max_edgelets.saturating_sub(self.edgelets.len());
+        if slots == 0 {
+            return;
+        }
+
+        let det = EdgeletDetector::new(
+            self.config.edgelet_threshold,
+            self.config.edgelet_block_size,
+        )
+        .with_corner_ratio(self.config.edgelet_corner_ratio);
+        let input = self.curr_pyramid.u8_level(0);
+        let free: Vec<Edgelet> = det
+            .detect_with_scratch(input, &mut self.edgelet_scratch)
+            .into_iter()
+            .filter(|e| !self.grid.is_occupied(e.feature.x, e.feature.y))
+            .collect();
+        let mut picked = best_per_cell(&free, self.config.cell_size, self.img_w, self.img_h);
+        picked.sort_by(|a, b| b.feature.score.total_cmp(&a.feature.score));
+        picked.truncate(slots);
+
+        for mut edgelet in picked {
+            edgelet.feature.id = self.next_id;
+            self.next_id += 1;
+            self.grid.mark(edgelet.feature.x, edgelet.feature.y);
+            let birth_normal = (edgelet.nx, edgelet.ny);
+            self.edgelets.push(EdgeletTrack {
+                edgelet,
+                age: 1,
+                normal_flow: 0.0,
+                birth_normal,
+            });
+        }
+    }
+}
+
+/// Fewest tracked corners near an edgelet for their flow to predict it.
+const MIN_FLOW_NEIGHBOURS: usize = 3;
+
+/// The median of a non-empty slice, reordering it.
+fn median(v: &mut [f32]) -> f32 {
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+}
+
+/// Where a pixel moves under a pure rotation `r` (prev -> curr camera): the
+/// edgelets' prediction from a pose prior, exact at infinite depth.
+fn rotate_pixel(cam: &CameraProjection, r: &[[f64; 3]; 3], x: f32, y: f32) -> Option<(f32, f32)> {
+    let b = cam.unproject(Pixel::new(x as f64, y as f64))?.vector();
+    let rb = Vector3::new(
+        r[0][0] * b.x + r[0][1] * b.y + r[0][2] * b.z,
+        r[1][0] * b.x + r[1][1] * b.y + r[1][2] * b.z,
+        r[2][0] * b.x + r[2][1] * b.y + r[2][2] * b.z,
+    );
+    let p = cam.project(rb)?;
+    Some((p.0.x as f32, p.0.y as f32))
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1728,33 @@ fn compute_min_rotation(mut v: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pinhole() -> CameraProjection {
+        CameraIntrinsics::new(200.0, 200.0, 80.0, 60.0, 160, 120).projection()
+    }
+
+    #[test]
+    fn rotate_pixel_follows_the_rotation() {
+        let cam = pinhole();
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let (x, y) = rotate_pixel(&cam, &identity, 30.0, 70.0).unwrap();
+        assert!((x - 30.0).abs() < 1e-4 && (y - 70.0).abs() < 1e-4);
+
+        // A rotation about y by a: the principal point moves to cx − f tan a
+        // (x_curr = R x_prev turns the forward ray towards −x for a > 0).
+        let a = 0.05f64;
+        let r = [
+            [a.cos(), 0.0, a.sin()],
+            [0.0, 1.0, 0.0],
+            [-a.sin(), 0.0, a.cos()],
+        ];
+        let (x, y) = rotate_pixel(&cam, &r, 80.0, 60.0).unwrap();
+        let expected = 80.0 + 200.0 * a.tan();
+        assert!(
+            (x as f64 - expected).abs() < 1e-3 && (y - 60.0).abs() < 1e-3,
+            "({x}, {y})"
+        );
+    }
 
     /// Create a textured scene with multiple squares — good for detection + tracking.
     fn make_scene(w: usize, h: usize, shift_x: usize, shift_y: usize) -> Image<u8> {

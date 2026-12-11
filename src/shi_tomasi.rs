@@ -198,8 +198,7 @@ impl ShiTomasiScratch {
             return;
         }
 
-        let sigma = block_size as f32 * 0.5 + 0.5;
-        let kernel = gaussian_kernel_1d(block_size, sigma);
+        let kernel = tensor_kernel(block_size);
         compute_tensor_products(image, &mut self.ix2, &mut self.iy2, &mut self.ixiy);
         blur_tensor_rows(
             w,
@@ -246,8 +245,7 @@ impl ShiTomasiScratch {
         let n_cells = cols * rows;
 
         compute_tensor_products(image, &mut self.ix2, &mut self.iy2, &mut self.ixiy);
-        let sigma = block_size as f32 * 0.5 + 0.5;
-        let kernel = gaussian_kernel_1d(block_size, sigma);
+        let kernel = tensor_kernel(block_size);
         blur_tensor_rows(
             w,
             h,
@@ -317,7 +315,19 @@ impl ShiTomasiScratch {
     }
 }
 
-fn compute_tensor_products(image: &Image<u8>, ix2: &mut [f32], iy2: &mut [f32], ixiy: &mut [f32]) {
+/// The Gaussian window the structure tensor is summed over, for a
+/// `block_size` (half-size). Shared with the edgelet detector.
+pub(crate) fn tensor_kernel(block_size: usize) -> Vec<f32> {
+    let sigma = block_size as f32 * 0.5 + 0.5;
+    gaussian_kernel_1d(block_size, sigma)
+}
+
+pub(crate) fn compute_tensor_products(
+    image: &Image<u8>,
+    ix2: &mut [f32],
+    iy2: &mut [f32],
+    ixiy: &mut [f32],
+) {
     let w = image.width();
     let h = image.height();
     let src = image.as_slice();
@@ -477,7 +487,7 @@ fn compute_tensor_row(
     ixiy_row[last] = gxl * gyl;
 }
 
-fn sobel_at_clamped(
+pub(crate) fn sobel_at_clamped(
     src: &[u8],
     stride: usize,
     w: usize,
@@ -508,7 +518,7 @@ fn sobel_at_clamped(
     (gx, gy)
 }
 
-fn blur_tensor_rows(
+pub(crate) fn blur_tensor_rows(
     w: usize,
     h: usize,
     kernel: &[f32],

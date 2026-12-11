@@ -44,9 +44,9 @@
 //! - Config files (`serde`): `config::FrontendSection`, `StereoSection`.
 //!
 //! The other modules are public too, for the tests, benchmarks and examples
-//! and for whoever wants the building blocks (FAST, Shi-Tomasi, Harris, KLT,
-//! NMS, RANSAC, the GPU kernels' pipelines), but they follow the frontend's
-//! needs and may change from one revision to the next.
+//! and for whoever wants the building blocks (FAST, Shi-Tomasi, Harris,
+//! edgelets, KLT, NMS, RANSAC, the GPU kernels' pipelines), but they follow
+//! the frontend's needs and may change from one revision to the next.
 
 pub mod camera;
 pub mod checkerboard;
@@ -55,6 +55,7 @@ pub mod config;
 pub mod convert;
 pub mod convolution;
 pub mod dense_stereo;
+pub mod edgelet;
 pub mod essential;
 pub mod fast;
 pub mod frontend;
